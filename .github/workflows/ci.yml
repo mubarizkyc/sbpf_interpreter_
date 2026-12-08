@@ -18,20 +18,20 @@ jobs:
     - name: Checkout main project
       uses: actions/checkout@v4
 
-    - name: Install Rust Toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: rustfmt # Keep rustfmt if you want formatting checks, otherwise remove this line too
+    # Installs the exact toolchain + components declared in rust-toolchain.toml.
+    # `rustup show` triggers rustup to read the file and install the pinned
+    # channel (1.98.1) and the `rustfmt` component listed there.
+    - name: Install Rust Toolchain (from rust-toolchain.toml)
+      run: |
+        rustup show
+        rustc --version
+        cargo fmt --version
 
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
 
-    # --- FORMATTING CHECK (Optional: Remove this block if you don't want fmt checks either) ---
     - name: Check Rust Formatting
       run: cargo fmt --all -- --check
-
-    # --- LINTING REMOVED ---
-    # We are skipping clippy to avoid dependency-related style errors
 
     - name: Build Release Binary
       run: cargo build --release
