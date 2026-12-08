@@ -2396,6 +2396,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "solana-account",
  "solana-clock 4.0.0",
  "solana-epoch-schedule",

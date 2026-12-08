@@ -43,32 +43,49 @@ pub struct VirtualMemory {
     pub ix_data_len: usize,
     pub program_id_offset: usize,
 }
-
 impl VirtualMemory {
     pub fn new(ctx: &TraceContext) -> Self {
-        let base = ctx.param_vm_addr; // 17179869184 (0x400000000)
-        // Helper: Converts Absolute VM Address -> Buffer-Relative Index
+        let base = ctx.param_vm_addr;
+
         let to_relative = |addr: usize| -> usize {
             if (addr as u64) >= base {
                 addr - base as usize
             } else {
-                addr // Fallback if it's already relative
+                addr
             }
         };
 
         let accounts = ctx
             .accounts
             .iter()
-            .map(|acc| MemRegion {
-                name: format!(
-                    "Acc #{} {}",
-                    acc.idx,
-                    if acc.is_writable { "(W)" } else { "(R)" }
-                ),
-                vm_start: acc.vm_start,
-                data: acc.initial_data.clone(),
+            .map(|acc| {
+                let data = acc.initial_data.clone().unwrap_or_else(|| {
+                    // TUI always runs with --dump-input; fall back to preview if somehow missing
+                    let mut buf = vec![0u8; acc.initial_data_len];
+                    let n = acc.initial_data_preview.len().min(buf.len());
+                    buf[..n].copy_from_slice(&acc.initial_data_preview[..n]);
+                    buf
+                });
+                MemRegion {
+                    name: format!(
+                        "Acc #{} {}",
+                        acc.idx,
+                        if acc.is_writable { "(W)" } else { "(R)" }
+                    ),
+                    vm_start: acc.vm_start,
+                    data,
+                }
             })
             .collect();
+
+        let input_data = ctx.param_bytes.clone().unwrap_or_else(|| {
+            // Same fallback: preview + zeros
+            let mut buf = vec![0u8; ctx.param_bytes_len];
+            let n = ctx.param_bytes_preview.len().min(buf.len());
+            buf[..n].copy_from_slice(&ctx.param_bytes_preview[..n]);
+            buf
+        });
+
         Self {
             stack: MemRegion {
                 name: "Stack".into(),
@@ -78,7 +95,7 @@ impl VirtualMemory {
             input: MemRegion {
                 name: "Input".into(),
                 vm_start: base,
-                data: ctx.param_bytes.clone(),
+                data: input_data,
             },
             accounts,
             ix_data_offset: to_relative(ctx.ix_data_offset),

@@ -50,6 +50,12 @@ use crate::trace_helpers::{
     DataFlowEntry, DiffResult, ExecutionResults, ExecutionTraces, compute_data_flow,
     compute_diff_result, parse_pubkey, prepare_inputs,
 };
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
 const MAX_PERMITTED_DATA_INCREASE: usize = 10240; //from crate solana_account_info
 #[derive(Parser, Debug)]
 #[command(
@@ -154,6 +160,8 @@ struct Cli {
     /// Decode CPI (sol_invoke_signed) calls: program_id, accounts, data preview
     #[arg(long, default_value_t = false)]
     trace_cpi_decode: bool,
+    #[arg(long, default_value_t = false)]
+    dump_input: bool,
 }
 // ---------------------------------------------------------------------------
 // JSON input types
@@ -317,8 +325,13 @@ impl InvokeContextCallback for MockCallback {}
 // Helpers
 // ---------------------------------------------------------------------------
 fn main() {
-    let tui_mode = std::env::args().any(|a| a == "--tui");
-    match run() {
+    let mut cli = Cli::parse();
+    // TUI requires full input bytes to reconstruct VirtualMemory
+    if cli.tui {
+        cli.dump_input = true;
+    }
+    let tui_mode = cli.tui; // use the parsed value, not re-scan env args
+    match run(cli) {
         Ok(output) => {
             if tui_mode {
                 tui::launch_tui(output).unwrap();
@@ -355,6 +368,7 @@ fn main() {
     }
 }
 fn build_memory_mapping<'a>(
+    cli: &Cli,
     invoke_context: &'a mut InvokeContext,
     executable: &Executable<InvokeContext>,
     feature_set: &SVMFeatureSet,
@@ -417,21 +431,30 @@ fn build_memory_mapping<'a>(
         .collect();
     let mut accounts_info = Vec::new();
     for range in &account_ranges {
-        // Grab the initial account bytes from the InvokeContext
         let initial_data = instruction_context
             .try_borrow_instruction_account(range.account_idx as u16)
-            .map(|acc| acc.get_data().to_vec()) // ✅ Copy the bytes into an owned Vec<u8>
+            .map(|acc| acc.get_data().to_vec())
             .unwrap_or_default();
-
         let is_writable = instruction_context
             .is_instruction_account_writable(range.account_idx as u16)
             .unwrap_or(false);
 
+        // ✅ Compact summary + optional full bytes
+        let preview: Vec<u8> = initial_data.iter().take(32).copied().collect();
+        let hash = sha256_hex(&initial_data);
+
         accounts_info.push(AccountTraceInfo {
             idx: range.account_idx,
             vm_start: range.vm_start,
-            initial_data: initial_data.to_vec(),
             is_writable,
+            initial_data_len: initial_data.len(),
+            initial_data_preview: preview,
+            initial_data_sha256: hash,
+            initial_data: if cli.dump_input {
+                Some(initial_data)
+            } else {
+                None
+            },
         });
     }
     // Get stack size from executable config
@@ -480,13 +503,21 @@ fn build_memory_mapping<'a>(
         ))
         .unwrap();
     let ix_data_len = instruction_context.get_instruction_data().len();
+    let ix_data = instruction_context.get_instruction_data();
+    let ix_data_len = ix_data.len();
+    let param_bytes_preview: Vec<u8> = parameter_bytes
+        .as_slice()
+        .iter()
+        .take(64)
+        .copied()
+        .collect();
+
     let trace_context = TraceContext {
         stack_base: ebpf::MM_STACK_START,
         stack_size,
         param_vm_addr: ebpf::MM_INPUT_START,
-        param_bytes: parameter_bytes.as_slice().to_vec(),
-        ix_data_offset: instruction_data_offset,
         accounts: accounts_info,
+        ix_data_offset: instruction_data_offset,
         ix_data_len,
         program_id_offset: instruction_data_offset + ix_data_len,
         initial_registers: {
@@ -494,6 +525,28 @@ fn build_memory_mapping<'a>(
             regs[1] = ebpf::MM_INPUT_START;
             regs[10] = ebpf::MM_STACK_START + stack_size as u64;
             regs
+        },
+        // ✅ Compact always-on
+        param_bytes_len: parameter_bytes.len(),
+        param_bytes_preview,
+        ix_data_hex: hex::encode(ix_data),
+        program_id_b58: {
+            // instruction_data_offset is an absolute VM address.
+            // Subtract MM_INPUT_START to get the relative offset within parameter_bytes
+            let ix_data_rel_offset =
+                (instruction_data_offset as usize).saturating_sub(ebpf::MM_INPUT_START as usize);
+            let pid_rel_off = ix_data_rel_offset + ix_data_len;
+            parameter_bytes
+                .as_slice()
+                .get(pid_rel_off..pid_rel_off.saturating_add(32))
+                .map(|b| bs58::encode(b).into_string())
+                .unwrap_or_default()
+        },
+        // ✅ Full bytes behind flag
+        param_bytes: if cli.dump_input {
+            Some(parameter_bytes.as_slice().to_vec())
+        } else {
+            None
         },
     };
     Ok((
@@ -798,22 +851,40 @@ fn build_trace_config(
 // Add this to your JSON Trace Output struct
 #[derive(Serialize)]
 pub struct TraceContext {
-    pub stack_base: u64, // Usually 0x2_0000_0000
+    pub stack_base: u64,
     pub stack_size: usize,
-    pub param_vm_addr: u64,   // Usually 0x4_0000_0000 (MM_INPUT_START)
-    pub param_bytes: Vec<u8>, // The serialized metadata + IX data
+    pub param_vm_addr: u64,
     pub accounts: Vec<AccountTraceInfo>,
     pub ix_data_offset: usize,
     pub ix_data_len: usize,
     pub program_id_offset: usize,
     pub initial_registers: [u64; 11],
+
+    // ✅ New compact fields (always present)
+    pub param_bytes_len: usize,
+    pub param_bytes_preview: Vec<u8>, // first 64 bytes
+    pub ix_data_hex: String,
+    pub program_id_b58: String,
+
+    // ✅ Full bytes only when --dump-input
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param_bytes: Option<Vec<u8>>,
 }
+
 #[derive(Serialize)]
 pub struct AccountTraceInfo {
     pub idx: usize,
     pub vm_start: u64,
-    pub initial_data: Vec<u8>, // Crucial for seeing what the program READS
     pub is_writable: bool,
+
+    // ✅ New compact fields (always present)
+    pub initial_data_len: usize,
+    pub initial_data_preview: Vec<u8>, // first 32 bytes
+    pub initial_data_sha256: String,   // integrity hash
+
+    // ✅ Full bytes only when --dump-input
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_data: Option<Vec<u8>>,
 }
 fn execute(
     cli: &Cli,
@@ -914,9 +985,10 @@ fn execute(
         _heap_data,
         parameter_bytes,
         account_ranges,
-        instruction_data_offset,
+        _instruction_data_offset,
         trace_context,
     ) = build_memory_mapping(
+        cli, // ⬅️ pass cli
         &mut invoke_context,
         &executable,
         &feature_set,
@@ -1096,8 +1168,7 @@ fn collect_output(cli: &Cli, exec_results: ExecutionResults) -> Result<Output> {
     }
 }
 
-fn run() -> Result<Output> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<Output> {
     //hello
     // Step 1: Input Preparation
     let (
